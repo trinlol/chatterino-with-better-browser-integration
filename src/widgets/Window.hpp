@@ -33,12 +33,15 @@ class Window : public BaseWindow
 
 public:
     explicit Window(WindowType type, QWidget *parent);
+    ~Window() override;
 
     WindowType getType();
     SplitNotebook &getNotebook();
 
     void setPopupID(size_t id);
     std::optional<size_t> popupID() const;
+
+    void restoreFromTray();
 
     pajlada::Signals::NoArgSignal closed;
 
@@ -57,7 +60,6 @@ private:
     void onAccountSelected();
     void addMenuBar();
     void minimizeToTray();
-    void restoreFromTray();
 
     WindowType type_;
 

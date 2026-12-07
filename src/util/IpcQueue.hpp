@@ -4,11 +4,12 @@
 
 #pragma once
 
+#include <QByteArray>
+
 #include <chrono>
 #include <memory>
 #include <utility>
 
-class QByteArray;
 class QString;
 
 namespace chatterino {
@@ -20,6 +21,7 @@ class Paths;
 namespace chatterino::ipc {
 
 void initPaths(const Paths *paths);
+QString ipcDirectory();
 
 enum class DeliveryStatus {
     Delivered,
@@ -28,6 +30,17 @@ enum class DeliveryStatus {
     InvalidMessage,
     /// Accepted for asynchronous delivery; the outcome is only logged.
     Queued,
+};
+
+enum class ReceiveStatus {
+    Received,
+    Timeout,
+    Error,
+};
+
+struct ReceiveResult {
+    ReceiveStatus status = ReceiveStatus::Timeout;
+    QByteArray data;
 };
 
 [[nodiscard]] DeliveryStatus sendMessage(const char *name,
@@ -53,6 +66,8 @@ public:
     QByteArray receive();
     /// Wait for at most `timeout`; an empty array means timeout or error.
     QByteArray receiveFor(std::chrono::milliseconds timeout);
+    /// Wait for at most `timeout`, distinguishing idle timeouts from IPC errors.
+    ReceiveResult receiveForWithStatus(std::chrono::milliseconds timeout);
 
 private:
     IpcQueue(IpcQueuePrivate *priv);

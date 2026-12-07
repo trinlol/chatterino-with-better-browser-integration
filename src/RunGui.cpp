@@ -22,9 +22,14 @@
 #include "util/UnixSignalHandler.hpp"
 #include "widgets/dialogs/LastRunCrashDialog.hpp"
 #include "widgets/dialogs/SettingsDialog.hpp"
+#include "widgets/Window.hpp"
 
 #include <QApplication>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QPalette>
 #include <QSessionManager>
 #include <QStyleFactory>
@@ -34,6 +39,10 @@
 #include <csignal>
 #include <cstdlib>
 #include <tuple>
+
+#ifdef Q_OS_WIN
+#    include <Windows.h>
+#endif
 
 #ifdef USEWINSDK
 #    include "util/WindowsHelper.hpp"
@@ -245,7 +254,43 @@ void clearCrashes(QDir dir)
     }
     qCDebug(chatterinoApp) << "Deleted" << deletedCount << "crashdumps";
 }
+QString singleInstanceServerName(const Paths &paths)
+{
+    const QByteArray key =
+        QDir::cleanPath(paths.rootAppDataDirectory).toLower().toUtf8();
+    const QByteArray digest =
+        QCryptographicHash::hash(key, QCryptographicHash::Sha256).toHex();
+    return QStringLiteral("chatterino-better-browser-%1")
+        .arg(QString::fromLatin1(digest.left(16)));
+}
 }  // namespace
+
+bool tryActivateRunningGuiInstance(const Paths &paths)
+{
+    QLocalSocket socket;
+    socket.connectToServer(singleInstanceServerName(paths));
+    if (!socket.waitForConnected(300))
+    {
+        return false;
+    }
+
+#ifdef Q_OS_WIN
+    ::AllowSetForegroundWindow(ASFW_ANY);
+#endif
+    socket.write("activate\n");
+    socket.flush();
+    if (!socket.waitForBytesWritten(300))
+    {
+        return false;
+    }
+    if (!socket.waitForReadyRead(500))
+    {
+        return false;
+    }
+    const QByteArray reply = socket.readAll();
+    socket.disconnectFromServer();
+    return reply.contains("ok");
+}
 
 void runGui(QApplication &a, const Modes &modes, const Paths &paths,
             Settings &settings, const Args &args, Updates &updates)
@@ -323,6 +368,54 @@ void runGui(QApplication &a, const Modes &modes, const Paths &paths,
 
     Application app(settings, paths, args, updates);
     app.initialize(settings, modes, paths);
+
+    QLocalServer *instanceServer = nullptr;
+    if (!args.isFramelessEmbed && args.customChannels.empty())
+    {
+        const QString serverName = singleInstanceServerName(paths);
+        QLocalServer::removeServer(serverName);
+        instanceServer = new QLocalServer(qApp);
+        if (instanceServer->listen(serverName))
+        {
+            QObject::connect(
+                instanceServer, &QLocalServer::newConnection, instanceServer,
+                [instanceServer, &app] {
+                    while (auto *client =
+                               instanceServer->nextPendingConnection())
+                    {
+                        QObject::connect(
+                            client, &QLocalSocket::readyRead, client,
+                            [client, &app] {
+                                const QByteArray msg = client->readAll();
+                                if (msg.contains("activate"))
+                                {
+                                    if (auto *windows = app.getWindows())
+                                    {
+                                        windows->getMainWindow()
+                                            .restoreFromTray();
+                                    }
+                                    client->write("ok\n");
+                                    client->flush();
+                                    client->disconnectFromServer();
+                                }
+                            });
+                        QObject::connect(client, &QLocalSocket::disconnected,
+                                         client, &QObject::deleteLater);
+                    }
+                });
+            QObject::connect(qApp, &QApplication::aboutToQuit, instanceServer,
+                             [instanceServer] {
+                                 instanceServer->close();
+                             });
+        }
+        else
+        {
+            qCWarning(chatterinoApp)
+                << "Failed to start single-instance server:"
+                << instanceServer->errorString();
+        }
+    }
+
     app.run();
 
     chatterino::NetworkManager::deinit();

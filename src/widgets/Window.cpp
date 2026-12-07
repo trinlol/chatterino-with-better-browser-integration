@@ -58,6 +58,10 @@
 #include <QSystemTrayIcon>
 #include <QVBoxLayout>
 
+#ifdef Q_OS_WIN
+#    include <Windows.h>
+#endif
+
 namespace chatterino {
 
 Window::Window(WindowType type, QWidget *parent)
@@ -263,6 +267,14 @@ void Window::minimizeToTray()
     this->hide();
 }
 
+Window::~Window()
+{
+    if (this->trayIcon_ != nullptr)
+    {
+        this->trayIcon_->hide();
+    }
+}
+
 void Window::restoreFromTray()
 {
     if (this->trayIcon_ != nullptr)
@@ -275,6 +287,20 @@ void Window::restoreFromTray()
                          Qt::WindowActive);
     this->raise();
     this->activateWindow();
+#ifdef Q_OS_WIN
+    if (auto hwnd = reinterpret_cast<HWND>(this->winId()); hwnd != nullptr)
+    {
+        if (::IsIconic(hwnd))
+        {
+            ::ShowWindow(hwnd, SW_RESTORE);
+        }
+        else
+        {
+            ::ShowWindow(hwnd, SW_SHOW);
+        }
+        ::SetForegroundWindow(hwnd);
+    }
+#endif
 }
 
 void Window::addLayout()

@@ -251,6 +251,57 @@ TEST(IpcQueue, ReplacedQueueAcceptsNewMessages)
 
     const auto received = second->receiveFor(1s);
     EXPECT_EQ(received, QByteArrayLiteral("{\"action\":\"sync\"}"));
+
+    const auto idle = second->receiveForWithStatus(25ms);
+    EXPECT_EQ(idle.status, ipc::ReceiveStatus::Timeout);
+    EXPECT_TRUE(idle.data.isEmpty());
+
+    EXPECT_EQ(ipc::sendMessage(queueName,
+                               QByteArrayLiteral("{\"action\":\"stale\"}")),
+              ipc::DeliveryStatus::Delivered);
+    second.reset();
+
+    auto [third, thirdError] =
+        ipc::IpcQueue::tryReplaceOrCreate(queueName, 10, 1024);
+    ASSERT_TRUE(thirdError.isEmpty());
+    const auto afterReplace = third->receiveForWithStatus(25ms);
+    EXPECT_EQ(afterReplace.status, ipc::ReceiveStatus::Timeout);
+    EXPECT_TRUE(afterReplace.data.isEmpty());
+
+    third.reset();
+    ipc::IpcQueue::remove(queueName);
+}
+
+TEST(AttachmentSessionRegistry, PreservesHostQueueAndReturnsSessionOnTake)
+{
+    AttachmentSessionRegistry registry;
+    AttachmentSession session{
+        .sessionId = "s-host",
+        .browserWindowId = "42",
+        .tabId = 7,
+        .generation = 1,
+        .channel = "example",
+        .browserHwnd = 100,
+        .leaseExpiresAt = 1000,
+        .winId = "42",
+        .hostQueue = "chatterino_browser_1234",
+    };
+
+    ASSERT_EQ(registry.prepare(session),
+              AttachmentSessionRegistry::PrepareResult::Prepared);
+    ASSERT_TRUE(registry.markReady(session.sessionId, session.generation));
+
+    auto renewed = session;
+    renewed.leaseExpiresAt = 2000;
+    renewed.hostQueue = "chatterino_browser_5678";
+    ASSERT_EQ(registry.renewLease(renewed),
+              AttachmentSessionRegistry::PrepareResult::AlreadyCurrent);
+
+    const auto taken = registry.take(session.sessionId, session.generation);
+    ASSERT_TRUE(taken.has_value());
+    EXPECT_EQ(taken->hostQueue, "chatterino_browser_5678");
+    EXPECT_EQ(taken->leaseExpiresAt, 2000);
+    EXPECT_TRUE(registry.empty());
 }
 
 class NativeMessagingFixture : public ::testing::Test

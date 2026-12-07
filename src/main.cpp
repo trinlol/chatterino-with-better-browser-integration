@@ -131,6 +131,12 @@ int main(int argc, char **argv)
     }
     else
     {
+        if (!args.isFramelessEmbed && args.customChannels.empty() &&
+            tryActivateRunningGuiInstance(*paths))
+        {
+            return 0;
+        }
+
         if (args.verbose)
         {
             attachToConsole();

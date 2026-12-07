@@ -427,16 +427,20 @@ async function safeGetWindow(windowId) {
 }
 
 async function requestActiveTwitchChatRect() {
-  const [tab] = await chrome.tabs
+  // Query across all browser windows rather than currentWindow: true. When
+  // the browser is opened first and Chatterino launches second, OS focus moves
+  // to Chatterino and MV3 service workers have no containing window, so
+  // currentWindow can miss active Twitch tabs in other or unfocused windows.
+  const tabs = await chrome.tabs
     .query({
       active: true,
-      currentWindow: true,
       url: "*://*.twitch.tv/*",
     })
     .catch(() => []);
-  if (!tab?.url) return;
-
-  await onTabSelected(tab.url, tab, { startupReplay: true });
+  for (const tab of tabs) {
+    if (!tab?.url) continue;
+    await onTabSelected(tab.url, tab, { startupReplay: true });
+  }
 }
 
 function clearPendingAttach(windowId) {
@@ -1063,6 +1067,9 @@ function connectPort(fromRetry = false) {
           }
           void persistRecoveryState();
           void requestActiveTwitchChatRect();
+          if (msg.status === "desktop-ready" && nativeSupportsV2) {
+            void syncTabsSafely({ force: true });
+          }
           break;
         case "chat-attached":
           console.log('[ATTACH-DEBUG] Native sent chat-attached:', {
@@ -1387,6 +1394,14 @@ async function onTabSelected(url, tab, { startupReplay = false } = {}) {
     // detach from window
     await tryDetach(tab.windowId);
     return;
+  }
+
+  if (
+    !port &&
+    nativeConnection.state !== "connecting" &&
+    Date.now() - lastPortConnectAttempt >= PORT_CONNECT_COOLDOWN_MS
+  ) {
+    connectPort(true);
   }
 
   let selectionRevision = windowRevision(tab.windowId);
@@ -2183,7 +2198,7 @@ async function setPreviousTabs(tabs) {
   await chrome.storage.session.set({ previousTabs: [...tabs] });
 }
 
-async function syncTabs() {
+async function syncTabs({ force = false } = {}) {
   function compareTabs(lhs, rhs) {
     if (lhs.size !== rhs.size) {
       return false;
@@ -2203,7 +2218,7 @@ async function syncTabs() {
   const currentTabs = new Set(
     tabs.map((t) => matchChannelName(t.url)).filter(Boolean)
   );
-  if (compareTabs(previousTabs, currentTabs)) {
+  if (!force && compareTabs(previousTabs, currentTabs)) {
     return;
   }
   previousTabs = currentTabs;
@@ -2212,8 +2227,8 @@ async function syncTabs() {
 
   await setPreviousTabs(previousTabs);
 }
-function syncTabsSafely() {
-  return syncTabs().catch((error) =>
+function syncTabsSafely(options) {
+  return syncTabs(options).catch((error) =>
     console.warn("[Chatterino] Failed to sync Twitch tabs:", error)
   );
 }

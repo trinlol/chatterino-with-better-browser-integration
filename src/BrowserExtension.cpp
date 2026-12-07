@@ -11,6 +11,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QJsonDocument>
@@ -269,8 +270,27 @@ HWND resolveBrowserWindowFromForeground()
 
 struct BrowserWindowSearch {
     DWORD processId = 0;
-    HWND result = nullptr;
+    HWND preferredResult = nullptr;
+    HWND fallbackResult = nullptr;
 };
+
+bool isPreferredBrowserFrameWindow(HWND window)
+{
+    wchar_t className[128]{};
+    const int classLen = ::GetClassNameW(window, className, 128);
+    if (classLen > 0)
+    {
+        const QString cls = QString::fromWCharArray(className, classLen);
+        if (cls.compare(QStringLiteral("Chrome_WidgetWin_1"),
+                        Qt::CaseInsensitive) == 0 ||
+            cls.compare(QStringLiteral("MozillaWindowClass"),
+                        Qt::CaseInsensitive) == 0)
+        {
+            return ::GetWindowTextLengthW(window) > 0;
+        }
+    }
+    return ::GetWindowTextLengthW(window) > 0;
+}
 
 BOOL CALLBACK findBrowserWindowForProcess(HWND window, LPARAM parameter)
 {
@@ -282,9 +302,13 @@ BOOL CALLBACK findBrowserWindowForProcess(HWND window, LPARAM parameter)
     {
         return TRUE;
     }
-    // Browsers keep several invisible/zero-sized helper windows around; only a
-    // real top-level frame can host the overlay.
+    // Browsers keep several invisible/zero-sized/tool helper windows around;
+    // only a real top-level frame can host the overlay.
     if (::GetWindow(window, GW_OWNER) != nullptr)
+    {
+        return TRUE;
+    }
+    if ((::GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0)
     {
         return TRUE;
     }
@@ -295,8 +319,51 @@ BOOL CALLBACK findBrowserWindowForProcess(HWND window, LPARAM parameter)
         return TRUE;
     }
 
-    search->result = window;
-    return FALSE;
+    if (search->fallbackResult == nullptr)
+    {
+        search->fallbackResult = window;
+    }
+    if (isPreferredBrowserFrameWindow(window))
+    {
+        search->preferredResult = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/// Resolves a browser top-level window passed via `--parent-window=<hwnd>`
+/// when Chromium provides a non-zero handle.
+HWND browserWindowFromCommandLine()
+{
+    const auto args = QCoreApplication::arguments();
+    for (int i = 1; i < args.size(); ++i)
+    {
+        QString value;
+        if (args[i].startsWith(QStringLiteral("--parent-window=")))
+        {
+            value = args[i].mid(16);
+        }
+        else if (args[i] == QStringLiteral("--parent-window") &&
+                 i + 1 < args.size())
+        {
+            value = args[i + 1];
+        }
+        else
+        {
+            continue;
+        }
+        bool ok = false;
+        const auto raw = value.toULongLong(&ok);
+        if (ok && raw != 0)
+        {
+            auto *hwnd = reinterpret_cast<HWND>(static_cast<quintptr>(raw));
+            if (isSupportedBrowserWindow(hwnd))
+            {
+                return hwnd;
+            }
+        }
+    }
+    return nullptr;
 }
 
 /// Resolves a browser top-level window without relying on OS focus.
@@ -314,7 +381,8 @@ BOOL CALLBACK findBrowserWindowForProcess(HWND window, LPARAM parameter)
 HWND browserWindowFromHostProcess()
 {
     static HWND cached = nullptr;
-    if (cached != nullptr && isSupportedBrowserWindow(cached))
+    if (cached != nullptr && isSupportedBrowserWindow(cached) &&
+        ::IsWindowVisible(cached) != 0)
     {
         return cached;
     }
@@ -331,28 +399,86 @@ HWND browserWindowFromHostProcess()
 
         if (isSupportedBrowserProcess(parent))
         {
-            BrowserWindowSearch search{.processId = parent, .result = nullptr};
+            BrowserWindowSearch search{.processId = parent};
             ::EnumWindows(&findBrowserWindowForProcess,
                           reinterpret_cast<LPARAM>(&search));
-            if (search.result != nullptr &&
-                isSupportedBrowserWindow(search.result))
+            HWND candidate = search.preferredResult != nullptr
+                                 ? search.preferredResult
+                                 : search.fallbackResult;
+            if (candidate != nullptr && isSupportedBrowserWindow(candidate))
             {
-                cached = search.result;
+                cached = candidate;
                 break;
             }
         }
 
         current = parent;
     }
+    if (cached == nullptr)
+    {
+        if (auto fromCmd = browserWindowFromCommandLine(); fromCmd != nullptr)
+        {
+            cached = fromCmd;
+        }
+    }
     return cached;
 }
 #endif
 
+enum class DesktopReadyState {
+    Absent,
+    Dead,
+    Live,
+};
+
+struct DesktopReadyInfo {
+    DesktopReadyState state = DesktopReadyState::Absent;
+    QString instanceId;
+};
+
+DesktopReadyInfo readDesktopReadyInfo()
+{
+    const QString dir = ipc::ipcDirectory();
+    if (dir.isEmpty())
+    {
+        return {};
+    }
+
+    QFile file(QDir(dir).filePath(QStringLiteral("chatterino_gui_ready")));
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        return {};
+    }
+
+    const QString token = QString::fromUtf8(file.read(128)).trimmed();
+    const auto sep = token.indexOf(u':');
+    if (sep <= 0)
+    {
+        return {};
+    }
+
+    bool ok = false;
+    const auto pid = token.left(sep).toULongLong(&ok);
+    if (!ok || pid == 0)
+    {
+        return {};
+    }
+
+#ifdef Q_OS_WIN
+    if (!isProcessAlive(static_cast<DWORD>(pid)))
+    {
+        return {DesktopReadyState::Dead, {}};
+    }
+#endif
+
+    return {DesktopReadyState::Live, token};
+}
+
 QByteArray rememberBrowserWindow(QByteArray message,
+                                 const QString &hostQueue,
                                  QHash<QString, quintptr> &browserWindows,
                                  quintptr startupBrowserWindow)
 {
-#ifdef Q_OS_WIN
     auto document = QJsonDocument::fromJson(message);
     if (!document.isObject())
     {
@@ -360,15 +486,21 @@ QByteArray rememberBrowserWindow(QByteArray message,
     }
 
     auto root = document.object();
+    if (!hostQueue.isEmpty())
+    {
+        root.insert(QStringLiteral("hostQueue"), hostQueue);
+    }
+
+#ifdef Q_OS_WIN
     if (root.value("action").toString() != QStringLiteral("select"))
     {
-        return message;
+        return QJsonDocument(root).toJson(QJsonDocument::Compact);
     }
 
     const auto winId = root.value("winId").toString();
     if (winId.isEmpty())
     {
-        return message;
+        return QJsonDocument(root).toJson(QJsonDocument::Compact);
     }
 
     // The extension only sets this after Edge confirms that its window owns
@@ -417,44 +549,50 @@ QByteArray rememberBrowserWindow(QByteArray message,
         !isSupportedBrowserWindow(reinterpret_cast<HWND>(target)))
     {
         browserWindows.remove(winId);
-        return message;
+        return QJsonDocument(root).toJson(QJsonDocument::Compact);
     }
 
     root.insert("browserHwnd", QString::number(target));
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 #else
     (void)browserWindows;
-    return message;
+    (void)startupBrowserWindow;
+    return QJsonDocument(root).toJson(QJsonDocument::Compact);
 #endif
 }
 
-void runBrowserOutboundLoop()
+void runBrowserOutboundLoop(const QString &hostQueue)
 {
-    std::osyncstream(std::cerr) << "[BrowserExtension] runBrowserOutboundLoop: starting"
-              << std::endl;
+    const std::string hostQueueStd = hostQueue.toStdString();
+    std::osyncstream(std::cerr)
+        << "[BrowserExtension] runBrowserOutboundLoop: starting on queue '"
+        << hostQueueStd << "'" << std::endl;
 
-    // This native host is the sole creator and drainer of the outbound queue;
-    // the GUI only ever writes to it with open_only. A previous host that was
-    // force-killed (e.g. the browser closing) leaves a stale, file-backed queue
-    // behind on Windows. If that stale queue still holds its 100-message
-    // backlog, every GUI try_send returns QueueFull and responses are dropped,
-    // which breaks the desktop->browser path permanently. Replace (remove then
-    // create) so each host launch starts from a clean, drained queue.
+    // Each native host owns its own PID-scoped outbound queue so concurrent
+    // browsers (Chrome, Edge, Firefox), multiple profiles, or transient
+    // one-shot native calls never unlink or steal from another host's queue.
     auto [messageQueue, error] = ipc::IpcQueue::tryReplaceOrCreate(
-        "chatterino_browser", nm::IPC_QUEUE_MAX_MESSAGES,
+        hostQueueStd.c_str(), nm::IPC_QUEUE_MAX_MESSAGES,
         nm::MAX_IPC_MESSAGE_SIZE);
 
     if (!error.isEmpty() || !messageQueue)
     {
         std::osyncstream(std::cerr)
             << "[BrowserExtension] runBrowserOutboundLoop: failed to "
-            << "open/create IPC queue 'chatterino_browser' - error: "
+            << "open/create IPC queue '" << hostQueueStd << "' - error: "
             << error.toStdString() << std::endl;
         return;
     }
 
-    std::osyncstream(std::cerr) << "[BrowserExtension] runBrowserOutboundLoop: IPC queue "
-              << "'chatterino_browser' opened successfully" << std::endl;
+    std::osyncstream(std::cerr)
+        << "[BrowserExtension] runBrowserOutboundLoop: IPC queue '"
+        << hostQueueStd << "' opened successfully" << std::endl;
+
+    // Record any already-running desktop instance before announcing host
+    // readiness. If the desktop starts *after* this host, the marker will
+    // transition from absent/dead to live and emit desktop-ready even if the
+    // desktop's direct IPC broadcast raced with host startup.
+    QString lastAnnouncedDesktopInstance = readDesktopReadyInfo().instanceId;
 
     // The desktop process can start before this outbound queue exists. Tell
     // the extension when the host is ready so it can replay the active chat
@@ -479,14 +617,61 @@ void runBrowserOutboundLoop()
                        "browser process "
                     << ancestorBrowserPid << " exited, terminating host"
                     << std::endl;
+                messageQueue.reset();
+                ipc::IpcQueue::remove(hostQueueStd.c_str());
                 _Exit(0);
             }
 #endif
+            const auto desktop = readDesktopReadyInfo();
+            if (desktop.state == DesktopReadyState::Live)
+            {
+                if (desktop.instanceId != lastAnnouncedDesktopInstance)
+                {
+                    lastAnnouncedDesktopInstance = desktop.instanceId;
+                    std::osyncstream(std::cerr)
+                        << "[BrowserExtension] runBrowserOutboundLoop: "
+                           "detected new desktop instance "
+                        << desktop.instanceId.toStdString()
+                        << ", sending desktop-ready" << std::endl;
+                    sendToBrowser(QLatin1String{
+                        R"({"type":"status","status":"desktop-ready","protocolVersion":2,"capabilities":["sessions"]})"});
+                }
+            }
+            else
+            {
+                lastAnnouncedDesktopInstance.clear();
+            }
             continue;
         }
-        std::osyncstream(std::cerr) << "[BrowserExtension] runBrowserOutboundLoop: received "
-                  << "message from IPC queue 'chatterino_browser' - length="
-                  << buf.size() << " content=" << buf.constData() << std::endl;
+
+        if (buf.contains("desktop-ready"))
+        {
+            const auto doc = QJsonDocument::fromJson(buf);
+            if (doc.isObject())
+            {
+                const auto obj = doc.object();
+                if (obj.value("type").toString() == QStringLiteral("status") &&
+                    obj.value("status").toString() ==
+                        QStringLiteral("desktop-ready"))
+                {
+                    const auto instanceId =
+                        obj.value("desktopInstance").toString();
+                    if (!instanceId.isEmpty())
+                    {
+                        if (instanceId == lastAnnouncedDesktopInstance)
+                        {
+                            continue;
+                        }
+                        lastAnnouncedDesktopInstance = instanceId;
+                    }
+                }
+            }
+        }
+
+        std::osyncstream(std::cerr)
+            << "[BrowserExtension] runBrowserOutboundLoop: received "
+            << "message from IPC queue '" << hostQueueStd << "' - length="
+            << buf.size() << " content=" << buf.constData() << std::endl;
         sendToBrowser(QLatin1String(buf.constData(), buf.size()));
     }
 }
@@ -494,6 +679,10 @@ void runBrowserOutboundLoop()
 void runLoop()
 {
     std::osyncstream(std::cerr) << "[BrowserExtension] runLoop: starting" << std::endl;
+
+    const QString hostQueue =
+        QStringLiteral("chatterino_browser_%1")
+            .arg(QCoreApplication::applicationPid());
 
     QHash<QString, quintptr> browserWindows;
 #ifdef Q_OS_WIN
@@ -509,8 +698,8 @@ void runLoop()
         startupBrowserWindow = reinterpret_cast<quintptr>(ownedBrowser);
     }
 #endif
-    auto outboundThread = std::thread([] {
-        runBrowserOutboundLoop();
+    auto outboundThread = std::thread([hostQueue] {
+        runBrowserOutboundLoop(hostQueue);
     });
     renameThread(outboundThread, "BrowserOutbound");
 
@@ -529,6 +718,7 @@ void runLoop()
                   << " content=" << buffer.constData() << std::endl;
 
         auto processedMessage = rememberBrowserWindow(std::move(buffer),
+                                                      hostQueue,
                                                       browserWindows,
 #ifdef Q_OS_WIN
                                                       startupBrowserWindow
@@ -536,6 +726,15 @@ void runLoop()
                                                       0
 #endif
                                                       );
+
+        if (readDesktopReadyInfo().state == DesktopReadyState::Dead)
+        {
+            std::osyncstream(std::cerr)
+                << "[BrowserExtension] runLoop: desktop GUI is not running "
+                   "(stale ready marker), dropping message until desktop starts"
+                << std::endl;
+            continue;
+        }
 
         std::osyncstream(std::cerr) << "[BrowserExtension] runLoop: sending message to IPC "
                   << "queue 'chatterino_gui' - length=" << processedMessage.size()
@@ -546,6 +745,7 @@ void runLoop()
 
     sendToBrowser(QLatin1String{
         R"({"type":"status","status":"exiting-host","reason":"received EOF"})"});
+    ipc::IpcQueue::remove(hostQueue.toStdString().c_str());
     _Exit(0);
 }
 }  // namespace

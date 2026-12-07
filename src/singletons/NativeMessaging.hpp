@@ -79,7 +79,8 @@ void writeToCout(const QByteArray &array);
 /// other queued messages (sendToBrowserExtension, sendMinuteWatchedViaBrowser).
 /// NativeMessagingServer::sendNativeChat is synchronous and not ordered
 /// relative to this queue.
-void sendToBrowserExtension(const QJsonObject &obj);
+void sendToBrowserExtension(const QJsonObject &obj,
+                            const QString &targetQueue = {});
 
 /// The desktop-side record of an acknowledged overlay.  The opaque session
 /// ID, not the channel name, is the primary key because a channel may appear
@@ -93,6 +94,7 @@ struct AttachmentSession {
     quintptr browserHwnd = 0;
     qint64 leaseExpiresAt = 0;
     QString winId;
+    QString hostQueue;
     bool ready = false;
 };
 
@@ -106,6 +108,8 @@ public:
     PrepareResult renewLease(const AttachmentSession &candidate);
     bool markReady(const QString &sessionId, qint64 generation);
     bool remove(const QString &sessionId, qint64 generation);
+    std::optional<AttachmentSession> take(const QString &sessionId,
+                                          qint64 generation);
     std::vector<AttachmentSession> removeForWindow(const QString &winId);
     bool hasWindow(const QString &winId) const;
     std::vector<AttachmentSession> expire(qint64 now);
@@ -139,6 +143,7 @@ public:
     /// True when a browser chat overlay is currently attached or a connected
     /// browser extension native host process is still running.
     static bool hasActiveBrowserIntegration();
+    QString defaultHostQueue() const;
     /// Returns a delivery result only when exactly one live browser overlay
     /// owns `channel`; ambiguous duplicate-channel sessions are never routed.
     /// Synchronous: the caller (SplitInput) falls back to IRC unless this
@@ -197,6 +202,7 @@ private:
     }
 
     void expireSessions();
+    void recordHostQueue(const QString &hostQueue);
 
     void syncChannels(const QJsonArray &twitchChannels);
     void updateEngagement(const QJsonObject &root);
@@ -214,6 +220,9 @@ private:
     /// yet, so none of them can touch a destroyed server.
     QMutex guiContextMutex_;
     std::unique_ptr<QObject> guiContext_;
+    mutable QMutex hostQueueMutex_;
+    QString lastHostQueue_;
+    QString desktopInstanceId_;
     static NativeMessagingServer *instance_;
     AttachmentSessionRegistry sessions_;
     bool legacyBrowserAttached_ = false;

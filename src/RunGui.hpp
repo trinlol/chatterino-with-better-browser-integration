@@ -14,6 +14,8 @@ class Settings;
 class Updates;
 class Modes;
 
+bool tryActivateRunningGuiInstance(const Paths &paths);
+
 void runGui(QApplication &a, const Modes &modes, const Paths &paths,
             Settings &settings, const Args &args, Updates &updates);
 

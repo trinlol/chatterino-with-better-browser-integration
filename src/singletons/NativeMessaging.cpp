@@ -174,6 +174,26 @@ bool isSupportedOverlayTarget(HWND window)
            executable.compare(u"brave.exe", Qt::CaseInsensitive) == 0;
 }
 
+bool isProcessAlive(DWORD processId)
+{
+    if (processId == 0)
+    {
+        return false;
+    }
+    auto process =
+        ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (process == nullptr)
+    {
+        return false;
+    }
+    DWORD exitCode = 0;
+    const bool alive =
+        ::GetExitCodeProcess(process, &exitCode) != 0 &&
+        exitCode == STILL_ACTIVE;
+    ::CloseHandle(process);
+    return alive;
+}
+
 bool hasRunningSiblingHostProcess()
 {
     const DWORD selfPid = ::GetCurrentProcessId();
@@ -524,6 +544,105 @@ qint64 leaseExpiry(const QJsonObject &root)
     return legacyDuration > 0 ? currentUtcMs() + legacyDuration : 0;
 }
 
+bool isValidHostQueueName(const QString &name)
+{
+    static const QRegularExpression pattern(
+        u"^chatterino_browser(?:_[0-9]{1,20})?$"_s);
+    return pattern.match(name).hasMatch();
+}
+
+QString parseHostQueue(const QJsonObject &root)
+{
+    const QString candidate = root["hostQueue"_L1].toString();
+    return isValidHostQueueName(candidate) ? candidate : QString{};
+}
+
+QString desktopReadyMarkerPath()
+{
+    const QString dir = ipc::ipcDirectory();
+    if (dir.isEmpty())
+    {
+        return {};
+    }
+    return QDir(dir).filePath(u"chatterino_gui_ready"_s);
+}
+
+void writeDesktopReadyMarker(const QString &instanceId)
+{
+    const QString path = desktopReadyMarkerPath();
+    if (path.isEmpty() || instanceId.isEmpty())
+    {
+        return;
+    }
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    {
+        file.write(instanceId.toUtf8());
+        file.flush();
+    }
+}
+
+void removeDesktopReadyMarker(const QString &expectedInstanceId)
+{
+    const QString path = desktopReadyMarkerPath();
+    if (path.isEmpty())
+    {
+        return;
+    }
+    if (!expectedInstanceId.isEmpty())
+    {
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly))
+        {
+            const QString current = QString::fromUtf8(file.read(128)).trimmed();
+            if (!current.isEmpty() && current != expectedInstanceId)
+            {
+                return;
+            }
+        }
+    }
+    QFile::remove(path);
+}
+
+std::vector<std::string> discoverLiveBrowserQueues()
+{
+    std::vector<std::string> queues;
+    const QString dirPath = ipc::ipcDirectory();
+    if (dirPath.isEmpty())
+    {
+        return queues;
+    }
+
+    QDir dir(dirPath);
+    const QStringList entries = dir.entryList(
+        {u"chatterino_browser"_s, u"chatterino_browser_*"_s}, QDir::Files);
+    for (const QString &entry : entries)
+    {
+        if (!isValidHostQueueName(entry))
+        {
+            continue;
+        }
+        if (entry.startsWith(u"chatterino_browser_"_s))
+        {
+            bool ok = false;
+            const auto pid = entry.mid(19).toULongLong(&ok);
+            if (!ok || pid == 0)
+            {
+                continue;
+            }
+#ifdef Q_OS_WIN
+            if (!isProcessAlive(static_cast<DWORD>(pid)))
+            {
+                ipc::IpcQueue::remove(entry.toStdString().c_str());
+                continue;
+            }
+#endif
+        }
+        queues.push_back(entry.toStdString());
+    }
+    return queues;
+}
+
 bool sameIdentity(const AttachmentSession &left, const AttachmentSession &right)
 {
     return left.sessionId == right.sessionId &&
@@ -555,6 +674,10 @@ AttachmentSessionRegistry::PrepareResult AttachmentSessionRegistry::prepare(
             }
             it->leaseExpiresAt =
                 std::max(it->leaseExpiresAt, candidate.leaseExpiresAt);
+            if (!candidate.hostQueue.isEmpty())
+            {
+                it->hostQueue = candidate.hostQueue;
+            }
             return PrepareResult::AlreadyCurrent;
         }
         if (replaced != nullptr)
@@ -612,6 +735,10 @@ AttachmentSessionRegistry::PrepareResult AttachmentSessionRegistry::renewLease(
         return PrepareResult::Conflict;
     }
     it->leaseExpiresAt = std::max(it->leaseExpiresAt, candidate.leaseExpiresAt);
+    if (!candidate.hostQueue.isEmpty())
+    {
+        it->hostQueue = candidate.hostQueue;
+    }
     return PrepareResult::AlreadyCurrent;
 }
 
@@ -631,14 +758,21 @@ bool AttachmentSessionRegistry::markReady(const QString &sessionId,
 bool AttachmentSessionRegistry::remove(const QString &sessionId,
                                        qint64 generation)
 {
+    return this->take(sessionId, generation).has_value();
+}
+
+std::optional<AttachmentSession> AttachmentSessionRegistry::take(
+    const QString &sessionId, qint64 generation)
+{
     QMutexLocker lock(&this->mutex_);
     const auto it = this->sessions_.find(sessionId);
     if (it == this->sessions_.end() || it->generation != generation)
     {
-        return false;
+        return std::nullopt;
     }
+    AttachmentSession removed = *it;
     this->sessions_.erase(it);
-    return true;
+    return removed;
 }
 
 std::vector<AttachmentSession> AttachmentSessionRegistry::removeForWindow(
@@ -856,8 +990,12 @@ public:
     }
 
     /// Returns false if the message was not accepted (outbox shutting down).
-    bool enqueue(QByteArray message)
+    bool enqueue(std::string queueName, QByteArray message)
     {
+        if (queueName.empty())
+        {
+            queueName = BROWSER_IPC_QUEUE_NAME;
+        }
         {
             std::lock_guard lock(this->mutex_);
             if (!this->accepting_)
@@ -871,7 +1009,8 @@ public:
                     << "dropping oldest message";
                 this->pending_.pop_front();
             }
-            this->pending_.push_back(std::move(message));
+            this->pending_.push_back(
+                OutboundMessage{std::move(queueName), std::move(message)});
             if (!this->worker_.joinable())
             {
                 this->worker_ = std::thread([this] {
@@ -919,6 +1058,11 @@ public:
     }
 
 private:
+    struct OutboundMessage {
+        std::string queueName;
+        QByteArray payload;
+    };
+
     static constexpr size_t MAX_PENDING = 256;
     static constexpr int MAX_ATTEMPTS = 3;
     static constexpr std::chrono::milliseconds RETRY_DELAY{50};
@@ -928,7 +1072,7 @@ private:
     {
         while (true)
         {
-            QByteArray message;
+            OutboundMessage item;
             {
                 std::unique_lock lock(this->mutex_);
                 this->cv_.wait(lock, [this] {
@@ -941,14 +1085,14 @@ private:
                 {
                     return;
                 }
-                message = std::move(this->pending_.front());
+                item = std::move(this->pending_.front());
                 this->pending_.pop_front();
                 this->busy_ = true;
             }
 
             try
             {
-                this->deliver(message);
+                this->deliver(item);
             }
             catch (const std::exception &ex)
             {
@@ -970,18 +1114,19 @@ private:
         }
     }
 
-    void deliver(const QByteArray &message)
+    void deliver(const OutboundMessage &item)
     {
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; ++attempt)
         {
             const auto status =
-                ipc::sendMessage(BROWSER_IPC_QUEUE_NAME, message);
+                ipc::sendMessage(item.queueName.c_str(), item.payload);
             if (status == ipc::DeliveryStatus::Delivered)
             {
                 if (attempt > 1)
                 {
                     qCDebug(chatterinoNativeMessage)
-                        << "sendToBrowserExtension: delivered on retry"
+                        << "sendToBrowserExtension: delivered to"
+                        << QString::fromStdString(item.queueName) << "on retry"
                         << attempt;
                 }
                 return;
@@ -992,14 +1137,17 @@ private:
                 attempt == MAX_ATTEMPTS)
             {
                 qCWarning(chatterinoNativeMessage)
-                    << "sendToBrowserExtension: delivery failed after"
+                    << "sendToBrowserExtension: delivery to"
+                    << QString::fromStdString(item.queueName) << "failed after"
                     << attempt << "attempt(s) -" << reason << "- message lost ("
-                    << message.size() << "bytes)";
+                    << item.payload.size() << "bytes)";
                 return;
             }
             qCDebug(chatterinoNativeMessage)
-                << "sendToBrowserExtension: delivery failed -" << reason
-                << "- retrying (" << attempt << "/" << MAX_ATTEMPTS << ")";
+                << "sendToBrowserExtension: delivery to"
+                << QString::fromStdString(item.queueName) << "failed -"
+                << reason << "- retrying (" << attempt << "/" << MAX_ATTEMPTS
+                << ")";
 
             std::unique_lock lock(this->mutex_);
             if (this->cv_.wait_for(lock, RETRY_DELAY, [this] {
@@ -1013,7 +1161,7 @@ private:
 
     std::mutex mutex_;
     std::condition_variable cv_;
-    std::deque<QByteArray> pending_;
+    std::deque<OutboundMessage> pending_;
     std::thread worker_;
     bool accepting_ = true;
     bool abort_ = false;
@@ -1023,7 +1171,7 @@ private:
 
 }  // namespace
 
-void sendToBrowserExtension(const QJsonObject &obj)
+void sendToBrowserExtension(const QJsonObject &obj, const QString &targetQueue)
 {
     if (!tryGetApp())
     {
@@ -1032,11 +1180,25 @@ void sendToBrowserExtension(const QJsonObject &obj)
         return;
     }
 
+    std::string queueName = BROWSER_IPC_QUEUE_NAME;
+    if (isValidHostQueueName(targetQueue))
+    {
+        queueName = targetQueue.toStdString();
+    }
+    else if (auto *server = NativeMessagingServer::instance())
+    {
+        const QString fallback = server->defaultHostQueue();
+        if (isValidHostQueueName(fallback))
+        {
+            queueName = fallback.toStdString();
+        }
+    }
+
     auto message = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     qCDebug(chatterinoNativeMessage)
-        << "sendToBrowserExtension: queueing message for 'chatterino_browser':"
-        << message;
-    BrowserOutbox::instance().enqueue(std::move(message));
+        << "sendToBrowserExtension: queueing message for"
+        << QString::fromStdString(queueName) << ":" << message;
+    BrowserOutbox::instance().enqueue(std::move(queueName), std::move(message));
 }
 
 // SERVER
@@ -1106,8 +1268,12 @@ ipc::DeliveryStatus NativeMessagingServer::sendNativeChat(
                         {u"browserWindowId"_s, session->browserWindowId},
                         {u"tabId"_s, session->tabId},
                         {u"generation"_s, session->generation}};
+    const std::string targetQueue =
+        isValidHostQueueName(session->hostQueue)
+            ? session->hostQueue.toStdString()
+            : std::string(BROWSER_IPC_QUEUE_NAME);
     return ipc::sendMessage(
-        BROWSER_IPC_QUEUE_NAME,
+        targetQueue.c_str(),
         QJsonDocument(payload).toJson(QJsonDocument::Compact));
 }
 
@@ -1142,19 +1308,39 @@ ipc::DeliveryStatus NativeMessagingServer::sendMinuteWatchedViaBrowser(
     // The browser reports the outcome via a minuteWatchedResult message, so
     // no caller needs a synchronous status: keep the GUI thread unblocked and
     // the message ordered behind queued status reports.
+    const std::string targetQueue =
+        isValidHostQueueName(session->hostQueue)
+            ? session->hostQueue.toStdString()
+            : std::string(BROWSER_IPC_QUEUE_NAME);
     return BrowserOutbox::instance().enqueue(
+               targetQueue,
                QJsonDocument(payload).toJson(QJsonDocument::Compact))
                ? ipc::DeliveryStatus::Queued
                : ipc::DeliveryStatus::QueueUnavailable;
+}
+
+QString NativeMessagingServer::defaultHostQueue() const
+{
+    QMutexLocker lock(&this->hostQueueMutex_);
+    return this->lastHostQueue_;
+}
+
+void NativeMessagingServer::recordHostQueue(const QString &hostQueue)
+{
+    if (!isValidHostQueueName(hostQueue))
+    {
+        return;
+    }
+    QMutexLocker lock(&this->hostQueueMutex_);
+    this->lastHostQueue_ = hostQueue;
 }
 
 NativeMessagingServer::~NativeMessagingServer()
 {
     instance_ = nullptr;
     this->thread->requestInterruption();
-    // Wake the upstream-style blocking receiver so it can observe the
-    // interruption request and shut down without force-terminating the
-    // QThread.
+    // Wake the receiver so it can observe the interruption request and shut
+    // down without force-terminating the QThread.
     (void)ipc::sendMessage(
         "chatterino_gui",
         QByteArrayLiteral(R"({"action":"sync","twitchChannels":[]})"));
@@ -1169,6 +1355,7 @@ NativeMessagingServer::~NativeMessagingServer()
         this->guiContext_.reset();
     }
     BrowserOutbox::instance().shutdown();
+    removeDesktopReadyMarker(this->desktopInstanceId_);
     if (!ipc::IpcQueue::remove("chatterino_gui"))
     {
         qCWarning(chatterinoNativeMessage) << "Failed to remove message queue";
@@ -1217,26 +1404,48 @@ void NativeMessagingServer::ReceiverThread::run()
         return;
     }
 
-    // A native host may already have forwarded the initial selection before
-    // this queue existed. Announce that the desktop receiver is ready so the
-    // extension can request and replay fresh geometry.
-    const auto announceReady = [] {
-        (void)ipc::sendMessage(
-            BROWSER_IPC_QUEUE_NAME,
-            QByteArrayLiteral(
-                R"({"type":"status","status":"desktop-ready","protocolVersion":2,"capabilities":["sessions"]})"));
+    // One or more browser native hosts may already be running before this
+    // desktop process launched (browser opened first). Write a desktop
+    // readiness marker so hosts polling for desktop startup always notice us,
+    // and broadcast desktop-ready directly to every live host queue.
+    const auto announceReady = [this] {
+        this->parent_.desktopInstanceId_ =
+            QStringLiteral("%1:%2")
+                .arg(QCoreApplication::applicationPid())
+                .arg(currentUtcMs());
+        writeDesktopReadyMarker(this->parent_.desktopInstanceId_);
+
+        QJsonObject readyPayload{
+            {u"type"_s, u"status"_s},
+            {u"status"_s, u"desktop-ready"_s},
+            {u"protocolVersion"_s, 2},
+            {u"capabilities"_s, QJsonArray{u"sessions"_s}},
+            {u"desktopInstance"_s, this->parent_.desktopInstanceId_},
+        };
+        const auto bytes =
+            QJsonDocument(readyPayload).toJson(QJsonDocument::Compact);
+
+        const auto liveQueues = discoverLiveBrowserQueues();
+        for (const auto &queueName : liveQueues)
+        {
+            BrowserOutbox::instance().enqueue(queueName, bytes);
+        }
     };
     announceReady();
 
     int consecutiveErrors = 0;
     while (!this->isInterruptionRequested())
     {
-        auto buf = messageQueue->receive();
-        if (buf.isEmpty())
+        auto received =
+            messageQueue->receiveForWithStatus(std::chrono::milliseconds(250));
+        if (received.status == ipc::ReceiveStatus::Timeout)
         {
-            // receive() only returns empty on an error (it already backs off
-            // briefly). A queue that keeps failing is broken: recreate it once
-            // in a while, and give up if even that fails.
+            continue;
+        }
+        if (received.status == ipc::ReceiveStatus::Error)
+        {
+            // A queue that keeps failing is broken: recreate it once in a
+            // while, and give up if even that fails.
             if (++consecutiveErrors < MAX_CONSECUTIVE_RECEIVE_ERRORS)
             {
                 continue;
@@ -1256,13 +1465,13 @@ void NativeMessagingServer::ReceiverThread::run()
                 return;
             }
             messageQueue = std::move(replacement);
-            // Messages sent while the queue was broken are lost; let the
-            // extension replay its geometry into the new queue.
+            // Messages sent while the queue was broken are lost; let all
+            // connected extensions replay their geometry into the new queue.
             announceReady();
             continue;
         }
         consecutiveErrors = 0;
-        auto document = QJsonDocument::fromJson(buf);
+        auto document = QJsonDocument::fromJson(received.data);
 
         this->handleMessage(document.object());
         this->parent_.expireSessions();
@@ -1272,6 +1481,12 @@ void NativeMessagingServer::ReceiverThread::run()
 void NativeMessagingServer::ReceiverThread::handleMessage(
     const QJsonObject &root)
 {
+    const QString hostQueue = parseHostQueue(root);
+    if (!hostQueue.isEmpty())
+    {
+        this->parent_.recordHostQueue(hostQueue);
+    }
+
     const auto message = nm::parseNativeMessage(root);
     if (!message)
     {
@@ -1295,6 +1510,7 @@ void NativeMessagingServer::ReceiverThread::handleMessage(
                 session.channel = identity.channel;
                 session.winId =
                     root["winId"_L1].toString(identity.browserWindowId);
+                session.hostQueue = hostQueue;
                 this->parent_.reportSession(
                     session, u"attachment-rejected"_s, u"malformed-message"_s,
                     root["requestId"_L1].toString(
@@ -1361,9 +1577,11 @@ void NativeMessagingServer::ReceiverThread::handleSelect(
     bool attach = root["attach"_L1].toBool();
     bool attachFullscreen = root["attach_fullscreen"_L1].toBool();
     QString name = root["name"_L1].toString(root["channel"_L1].toString());
+    const QString hostQueue = parseHostQueue(root);
     QString attachRequestId = root["attachRequestId"_L1].toString();
     const QString requestId = root["requestId"_L1].toString(attachRequestId);
     AttachmentSession session;
+    session.hostQueue = hostQueue;
     if (v2)
     {
         const auto identity = nm::parseAttachmentIdentity(root);
@@ -1656,12 +1874,14 @@ void NativeMessagingServer::ReceiverThread::handleSelect(
             }
             else if (!attachRequestId.isEmpty())
             {
-                sendToBrowserExtension(QJsonObject{
-                    {u"type"_s, "status"_L1},
-                    {u"status"_s, "chat-attached"_L1},
-                    {u"winId"_s, args.winId},
-                    {u"attachRequestId"_s, attachRequestId},
-                });
+                sendToBrowserExtension(
+                    QJsonObject{
+                        {u"type"_s, "status"_L1},
+                        {u"status"_s, "chat-attached"_L1},
+                        {u"winId"_s, args.winId},
+                        {u"attachRequestId"_s, attachRequestId},
+                    },
+                    hostQueue);
             }
 #else
             parent.legacyBrowserAttached_ = !v2;
@@ -1684,6 +1904,7 @@ void NativeMessagingServer::ReceiverThread::handleDetach(
         session.generation = identity.generation;
         session.channel = identity.channel;
         session.winId = root["winId"_L1].toString(identity.browserWindowId);
+        session.hostQueue = parseHostQueue(root);
         const auto requestId = root["requestId"_L1].toString(
             root["attachRequestId"_L1].toString());
         if (!this->parent_.sessions_.remove(session.sessionId,
@@ -1759,6 +1980,7 @@ void NativeMessagingServer::ReceiverThread::handleLeaseRenew(
     session.generation = identity.generation;
     session.channel = identity.channel;
     session.leaseExpiresAt = leaseExpiry(root);
+    session.hostQueue = parseHostQueue(root);
     const auto result = this->parent_.sessions_.renewLease(session);
     this->parent_.reportSession(
         session,
@@ -1783,7 +2005,8 @@ void NativeMessagingServer::ReceiverThread::handleReconcile(
         QJsonObject{{u"type"_s, u"status"_s},
                     {u"protocolVersion"_s, 2},
                     {u"status"_s, u"reconcile"_s},
-                    {u"requestId"_s, root["requestId"_L1].toString()}});
+                    {u"requestId"_s, root["requestId"_L1].toString()}},
+        parseHostQueue(root));
 }
 
 void NativeMessagingServer::ReceiverThread::handleNativeChatResult(
@@ -1812,17 +2035,19 @@ void NativeMessagingServer::ReceiverThread::handleNativeChatResult(
     qCDebug(chatterinoNativeMessage)
         << "Native chat result" << status << root["requestId"_L1].toString()
         << identity.sessionId;
-    sendToBrowserExtension(QJsonObject{
-        {u"action"_s, u"nativeChatResult"_s},
-        {u"protocolVersion"_s, 2},
-        {u"status"_s, status},
-        {u"requestId"_s, root["requestId"_L1].toString()},
-        {u"sessionId"_s, identity.sessionId},
-        {u"browserWindowId"_s, identity.browserWindowId},
-        {u"tabId"_s, identity.tabId},
-        {u"generation"_s, identity.generation},
-        {u"reason"_s, root["reason"_L1].toString()},
-    });
+    sendToBrowserExtension(
+        QJsonObject{
+            {u"action"_s, u"nativeChatResult"_s},
+            {u"protocolVersion"_s, 2},
+            {u"status"_s, status},
+            {u"requestId"_s, root["requestId"_L1].toString()},
+            {u"sessionId"_s, identity.sessionId},
+            {u"browserWindowId"_s, identity.browserWindowId},
+            {u"tabId"_s, identity.tabId},
+            {u"generation"_s, identity.generation},
+            {u"reason"_s, root["reason"_L1].toString()},
+        },
+        parseHostQueue(root));
 }
 
 void NativeMessagingServer::ReceiverThread::handleMinuteWatchedResult(
@@ -1922,7 +2147,7 @@ void NativeMessagingServer::reportSession(const AttachmentSession &session,
         << "reportSession: sending JSON to browser extension:"
         << jsonBytes;
 
-    sendToBrowserExtension(payload);
+    sendToBrowserExtension(payload, session.hostQueue);
 #ifdef CHATTERINO_HAVE_PLUGINS
     dispatchBetterBrowserEvent(BetterBrowserEvent{
         .event = u"attachment"_s,
@@ -1941,14 +2166,12 @@ void NativeMessagingServer::loseSession(const QString &sessionId,
 {
     // The registry removal is generation-exact, so a late overlay-death event
     // cannot tear down a newer replacement session.
-    if (!this->sessions_.remove(sessionId, generation))
+    const auto removed = this->sessions_.take(sessionId, generation);
+    if (!removed)
     {
         return;
     }
-    AttachmentSession session;
-    session.sessionId = sessionId;
-    session.generation = generation;
-    this->reportSession(session, u"attachment-lost"_s, reason);
+    this->reportSession(*removed, u"attachment-lost"_s, reason);
 }
 
 void NativeMessagingServer::ReceiverThread::handleEngagement(

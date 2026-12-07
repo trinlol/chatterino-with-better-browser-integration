@@ -1158,3 +1158,127 @@ test("focus change racing a tab switch cannot resurrect desired state for the ol
     false
   );
 });
+
+test("browser-first startup replays active Twitch tabs across unfocused windows on desktop-ready", async () => {
+  const harness = createBackgroundHarness({ windowFocused: false });
+  const tabA = {
+    id: 7,
+    windowId: 42,
+    url: "https://www.twitch.tv/alpha",
+    highlighted: true,
+    active: true,
+  };
+  const tabB = {
+    id: 11,
+    windowId: 99,
+    url: "https://www.twitch.tv/beta",
+    highlighted: true,
+    active: true,
+  };
+  const queryCalls = [];
+  harness.chrome.tabs.get = async (id) => (id === 11 ? tabB : tabA);
+  harness.chrome.tabs.query = async (queryInfo) => {
+    queryCalls.push(queryInfo);
+    if (queryInfo.currentWindow) {
+      return [];
+    }
+    return [tabA, tabB];
+  };
+
+  const context = vm.createContext({
+    chrome: harness.chrome,
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    Date,
+    Object,
+    Promise,
+    Set,
+    crypto: globalThis.crypto,
+    clearTimeout: harness.clearTimeout,
+    setTimeout: harness.setTimeout,
+    ChatterinoProtocol: {
+      CURRENT_VERSION: 2,
+      normalizeOutbound: (message) => message,
+    },
+    browser: undefined,
+  });
+  for (const file of ["extension-lifecycle.js", "background.js"]) {
+    vm.runInContext(
+      await readFile(new URL(`../${file}`, import.meta.url), "utf8"),
+      context
+    );
+  }
+  await settle();
+
+  // Browser opened first: native host is ready, desktop is not yet running.
+  harness.listeners["native.onMessage"]({
+    type: "status",
+    status: "native-host-ready",
+    protocolVersion: 2,
+    capabilities: ["sessions"],
+  });
+  await settle();
+
+  // Later, Chatterino desktop opens (taking OS focus) and emits desktop-ready.
+  queryCalls.length = 0;
+  harness.sentMessages.length = 0;
+  harness.nativeMessages.length = 0;
+  harness.listeners["native.onMessage"]({
+    type: "status",
+    status: "desktop-ready",
+    protocolVersion: 2,
+    capabilities: ["sessions"],
+  });
+  await settle();
+
+  assert.equal(
+    queryCalls.some((q) => q.currentWindow === true),
+    false,
+    "desktop-ready replay must not restrict tabs.query to currentWindow"
+  );
+  assert.deepEqual(
+    harness.sentMessages
+      .filter(([, m]) => m.action === "requestChatRect")
+      .map(([tabId]) => tabId)
+      .sort((a, b) => a - b),
+    [7, 11]
+  );
+  assert.ok(
+    harness.nativeMessages.some(
+      (m) =>
+        m.action === "sync" &&
+        m.twitchChannels.includes("alpha") &&
+        m.twitchChannels.includes("beta")
+    ),
+    "desktop-ready must force a fresh channel sync for already-open tabs"
+  );
+
+  // Unfocused browser windows respond with chat geometry and attach cleanly.
+  harness.listeners["runtime.onMessage"](
+    {
+      type: "chat-resized",
+      rect: { x: 1200, y: 50, width: 306, height: 720 },
+      dpr: 1,
+    },
+    { tab: tabA },
+    () => {}
+  );
+  harness.listeners["runtime.onMessage"](
+    {
+      type: "chat-resized",
+      rect: { x: 1200, y: 50, width: 306, height: 720 },
+      dpr: 1,
+    },
+    { tab: tabB },
+    () => {}
+  );
+  await settle();
+
+  const selects = harness.nativeMessages.filter((m) => m.action === "select");
+  assert.equal(selects.length, 2);
+  assert.deepEqual(
+    selects.map((m) => m.name).sort(),
+    ["alpha", "beta"]
+  );
+  assert.ok(selects.every((m) => m.startupReplay === true));
+  assert.ok(selects.every((m) => m.protocolVersion === 2));
+});
