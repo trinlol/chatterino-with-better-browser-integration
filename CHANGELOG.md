@@ -2,6 +2,14 @@
 
 ## Chatterino Better Browser
 
+### v2.7.8 (2026-12-07)
+
+#### Fixed
+
+- **Browser-First Startup Attachment**: Fixed attaching chat when the browser is opened before Chatterino — the extension now replays active Twitch tabs across all windows (even unfocused ones), forces a tab sync on `desktop-ready`, and reconnects the native port on tab selection if disconnected.
+- **Native Messaging & IPC Recovery**: Hardened IPC queue replacement/timeout handling, host-queue session tracking, and browser frame window resolution (`--parent-window` and preferred top-level window matching).
+- **Single-Instance Activation & Tray Restore**: Launching Chatterino while an instance is already running now activates and restores the existing window (including from the system tray) instead of opening a duplicate instance.
+
 ### v2.7.7 (2026-11-21)
 
 #### Added

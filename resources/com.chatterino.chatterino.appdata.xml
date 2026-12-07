@@ -35,6 +35,9 @@
         <binary>chatterino</binary>
     </provides>
     <releases>
+        <release version="2.7.8" date="2026-12-07">
+            <url>https://github.com/trinlol/chatterino-with-better-browser-integration/releases/tag/v2.7.8</url>
+        </release>
         <release version="2.7.7" date="2026-11-21">
             <url>https://github.com/trinlol/chatterino-with-better-browser-integration/releases/tag/v2.7.7</url>
         </release>
